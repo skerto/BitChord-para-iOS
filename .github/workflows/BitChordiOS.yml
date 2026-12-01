@@ -1,0 +1,22 @@
+name: Build IPA
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q BitChordiOS.zip
+      - run: brew install xcodegen
+      - working-directory: BitChordiOS
+        run: xcodegen generate
+      - working-directory: BitChordiOS
+        run: xcodebuild -project BitChordiOS.xcodeproj -scheme BitChordiOS -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - working-directory: BitChordiOS
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/BitChordiOS.app Payload/
+          zip -qr ../BitChord.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-ipa
+          path: BitChord.ipa
