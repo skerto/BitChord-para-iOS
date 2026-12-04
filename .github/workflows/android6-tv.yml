@@ -1,0 +1,956 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 00fc2be..cf806d9 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -83,9 +83,10 @@ android {
+ 
+     defaultConfig {
+         applicationId = "com.music.bitchord"
+-        // 26 keeps reach wide; real-time blur (RenderEffect) kicks in on API 31+,
+-        // Haze falls back to a translucent scrim below that.
+-        minSdk = 26
++        // 23 (Android 6.0) reaches older phones and Android TV boxes; real-time blur
++        // (RenderEffect) kicks in on API 31+, Haze falls back to a translucent scrim
++        // below that. java.time and friends are desugared, see coreLibraryDesugaring.
++        minSdk = 23
+         targetSdk = 36
+         versionCode = rootProject.extra["bitchordVersionCode"] as Int
+         versionName = rootProject.extra["bitchordVersionName"] as String
+@@ -217,6 +218,8 @@ android {
+     compileOptions {
+         sourceCompatibility = JavaVersion.VERSION_17
+         targetCompatibility = JavaVersion.VERSION_17
++        // java.time, java.util.stream etc. do not exist before Android 8; this backports them.
++        isCoreLibraryDesugaringEnabled = true
+     }
+     packaging {
+         resources {
+@@ -277,6 +280,7 @@ val newPipeExtractorRaw: Configuration by configurations.creating {
+     isCanBeConsumed = false
+ }
+ dependencies {
++    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+     newPipeExtractorRaw("com.github.TeamNewPipe:NewPipeExtractor:v0.26.3")
+ }
+ val newPipeExtractorStripped = tasks.register<org.gradle.api.tasks.bundling.Jar>(
+diff --git a/app/src/main/java/com/music/bitchord/data/NetworkCompat.kt b/app/src/main/java/com/music/bitchord/data/NetworkCompat.kt
+new file mode 100644
+index 0000000..db895b3
+--- /dev/null
++++ b/app/src/main/java/com/music/bitchord/data/NetworkCompat.kt
+@@ -0,0 +1,29 @@
++package com.music.bitchord.data
++
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.net.NetworkRequest
++import android.os.Build
++
++/**
++ * `registerDefaultNetworkCallback` arrived in Android 7 (API 24); BitChord now runs down to
++ * Android 6 (API 23).
++ *
++ * Below 24 this watches every network that can reach the internet instead of only the default one.
++ * That is a slightly noisier signal (the phone's mobile network coming and going while Wi-Fi stays
++ * the default one still fires), so callers that treat `onLost` as "offline" re-check
++ * `ConnectivityManager.activeNetwork` first.
++ */
++fun registerDefaultNetworkCallbackCompat(
++    manager: ConnectivityManager,
++    callback: ConnectivityManager.NetworkCallback,
++) {
++    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
++        manager.registerDefaultNetworkCallback(callback)
++    } else {
++        val request = NetworkRequest.Builder()
++            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
++            .build()
++        manager.registerNetworkCallback(request, callback)
++    }
++}
+diff --git a/app/src/main/java/com/music/bitchord/data/listentogether/ListenTogether.kt b/app/src/main/java/com/music/bitchord/data/listentogether/ListenTogether.kt
+index f0a8a4e..4b50e5e 100644
+--- a/app/src/main/java/com/music/bitchord/data/listentogether/ListenTogether.kt
++++ b/app/src/main/java/com/music/bitchord/data/listentogether/ListenTogether.kt
+@@ -716,7 +716,8 @@ object ListenTogether {
+         val manager = context.getSystemService(ConnectivityManager::class.java)
+         if (manager != null) {
+             runCatching {
+-                manager.registerDefaultNetworkCallback(
++                com.music.bitchord.data.registerDefaultNetworkCallbackCompat(
++                    manager,
+                     object : ConnectivityManager.NetworkCallback() {
+                         override fun onAvailable(network: Network) {
+                             // A real network switch is worth one recheck, unless
+@@ -733,6 +734,11 @@ object ListenTogether {
+                             }
+                         }
+                         override fun onLost(network: Network) {
++                            // Below API 24 the callback watches every network, not only the
++                            // default one: another network dropping is not an outage.
++                            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N &&
++                                manager.activeNetwork != null
++                            ) return
+                             _serverConnectionState.value = ServerConnectionState.Offline
+                             _serverStatus.value = ServerStatus(Health.OFFLINE)
+                         }
+diff --git a/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt b/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt
+index 43f54c7..b4f3a87 100644
+--- a/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt
++++ b/app/src/main/java/com/music/bitchord/data/settings/AppSettings.kt
+@@ -1321,7 +1321,8 @@ object AppSettings {
+         }
+         refresh()
+         runCatching {
+-            manager.registerDefaultNetworkCallback(
++            com.music.bitchord.data.registerDefaultNetworkCallbackCompat(
++                manager,
+                 object : ConnectivityManager.NetworkCallback() {
+                     override fun onAvailable(network: Network) = refresh()
+                     override fun onLost(network: Network) = refresh()
+diff --git a/app/src/main/java/com/music/bitchord/data/webdav/WebDavUploadNotifications.kt b/app/src/main/java/com/music/bitchord/data/webdav/WebDavUploadNotifications.kt
+index a994d92..415be85 100644
+--- a/app/src/main/java/com/music/bitchord/data/webdav/WebDavUploadNotifications.kt
++++ b/app/src/main/java/com/music/bitchord/data/webdav/WebDavUploadNotifications.kt
+@@ -88,7 +88,7 @@ object WebDavUploadNotifications {
+     private fun post(context: Context, notification: android.app.Notification) {
+         runCatching {
+             val manager = context.getSystemService(NotificationManager::class.java) ?: return
+-            manager.createNotificationChannel(
++            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) manager.createNotificationChannel(
+                 NotificationChannel(
+                     CHANNEL_ID,
+                     context.getString(R.string.upload_channel_name),
+diff --git a/app/src/main/java/com/music/bitchord/download/DownloadRecoveryWorker.kt b/app/src/main/java/com/music/bitchord/download/DownloadRecoveryWorker.kt
+index ba7ba48..d12cfc5 100644
+--- a/app/src/main/java/com/music/bitchord/download/DownloadRecoveryWorker.kt
++++ b/app/src/main/java/com/music/bitchord/download/DownloadRecoveryWorker.kt
+@@ -49,7 +49,7 @@ class DownloadRecoveryWorker(
+ 
+     private fun foregroundInfo(): ForegroundInfo {
+         val manager = applicationContext.getSystemService(NotificationManager::class.java)
+-        manager?.createNotificationChannel(
++        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) manager?.createNotificationChannel(
+             NotificationChannel(
+                 CHANNEL_ID,
+                 "Download recovery",
+diff --git a/app/src/main/java/com/music/bitchord/download/DownloadService.kt b/app/src/main/java/com/music/bitchord/download/DownloadService.kt
+index 98eafcf..94a4959 100644
+--- a/app/src/main/java/com/music/bitchord/download/DownloadService.kt
++++ b/app/src/main/java/com/music/bitchord/download/DownloadService.kt
+@@ -243,7 +243,7 @@ class DownloadService : Service() {
+ 
+     private fun createChannel() {
+         val manager = getSystemService(NotificationManager::class.java) ?: return
+-        manager.createNotificationChannel(
++        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) manager.createNotificationChannel(
+             NotificationChannel(
+                 CHANNEL_ID,
+                 "Downloads",
+diff --git a/app/src/main/java/com/music/bitchord/download/PlaylistSync.kt b/app/src/main/java/com/music/bitchord/download/PlaylistSync.kt
+index e020799..1bdcc51 100644
+--- a/app/src/main/java/com/music/bitchord/download/PlaylistSync.kt
++++ b/app/src/main/java/com/music/bitchord/download/PlaylistSync.kt
+@@ -444,7 +444,7 @@ object PlaylistSync {
+ 
+     private fun post(context: Context, id: Int, notification: Notification) {
+         val manager = notifications(context) ?: return
+-        manager.createNotificationChannel(
++        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) manager.createNotificationChannel(
+             NotificationChannel(
+                 CHANNEL_ID,
+                 context.getString(R.string.playlist_updates_channel),
+diff --git a/app/src/main/res/mipmap-anydpi/ic_launcher.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+similarity index 100%
+rename from app/src/main/res/mipmap-anydpi/ic_launcher.xml
+rename to app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+diff --git a/app/src/main/res/mipmap-anydpi/ic_launcher_round.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+similarity index 100%
+rename from app/src/main/res/mipmap-anydpi/ic_launcher_round.xml
+rename to app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass.xml b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass.xml
+new file mode 100644
+index 0000000..2b48428
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_background" />
++    <foreground android:drawable="@mipmap/ic_liquid_glass_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_clear.xml b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_clear.xml
+new file mode 100644
+index 0000000..f272be7
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_clear.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_clear_background" />
++    <foreground android:drawable="@mipmap/ic_liquid_glass_clear_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_clear_dark.xml b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_clear_dark.xml
+new file mode 100644
+index 0000000..baf6aab
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_clear_dark.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_clear_dark_background" />
++    <foreground android:drawable="@mipmap/ic_liquid_glass_clear_dark_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_dark.xml b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_dark.xml
+new file mode 100644
+index 0000000..dd44b43
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_liquid_glass_dark.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_dark_background" />
++    <foreground android:drawable="@mipmap/ic_liquid_glass_dark_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_monochrome.xml b/app/src/main/res/mipmap-anydpi-v26/ic_monochrome.xml
+new file mode 100644
+index 0000000..767faa5
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_monochrome.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_monochrome_background" />
++    <foreground android:drawable="@mipmap/ic_monochrome_foreground" />
++    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_neon_cyan.xml b/app/src/main/res/mipmap-anydpi-v26/ic_neon_cyan.xml
+new file mode 100644
+index 0000000..fdd6d28
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_neon_cyan.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_neon_cyan_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_neon_silver.xml b/app/src/main/res/mipmap-anydpi-v26/ic_neon_silver.xml
+new file mode 100644
+index 0000000..e76d3d7
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_neon_silver.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_neon_silver_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_neon_violet.xml b/app/src/main/res/mipmap-anydpi-v26/ic_neon_violet.xml
+new file mode 100644
+index 0000000..75f462f
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_neon_violet.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_neon_violet_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass.xml
+new file mode 100644
+index 0000000..63b8e28
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_background" />
++    <foreground android:drawable="@mipmap/ic_pixel_glass_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_clear.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_clear.xml
+new file mode 100644
+index 0000000..70d1e17
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_clear.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_clear_background" />
++    <foreground android:drawable="@mipmap/ic_pixel_glass_clear_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_clear_dark.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_clear_dark.xml
+new file mode 100644
+index 0000000..3720999
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_clear_dark.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_clear_dark_background" />
++    <foreground android:drawable="@mipmap/ic_pixel_glass_clear_dark_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_dark.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_dark.xml
+new file mode 100644
+index 0000000..5600834
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_glass_dark.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_dark_background" />
++    <foreground android:drawable="@mipmap/ic_pixel_glass_dark_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_cyan.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_cyan.xml
+new file mode 100644
+index 0000000..c442ab8
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_cyan.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_pixel_neon_cyan_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_silver.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_silver.xml
+new file mode 100644
+index 0000000..b26f490
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_silver.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_pixel_neon_silver_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_violet.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_violet.xml
+new file mode 100644
+index 0000000..bafda89
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_pixel_neon_violet.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_pixel_neon_violet_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass.xml b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass.xml
+new file mode 100644
+index 0000000..bd2b3c5
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_background" />
++    <foreground android:drawable="@mipmap/ic_samsung_glass_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_clear.xml b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_clear.xml
+new file mode 100644
+index 0000000..a534dfa
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_clear.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_clear_background" />
++    <foreground android:drawable="@mipmap/ic_samsung_glass_clear_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_clear_dark.xml b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_clear_dark.xml
+new file mode 100644
+index 0000000..bb6fb01
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_clear_dark.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_clear_dark_background" />
++    <foreground android:drawable="@mipmap/ic_samsung_glass_clear_dark_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_dark.xml b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_dark.xml
+new file mode 100644
+index 0000000..e503eea
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_glass_dark.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_glass_dark_background" />
++    <foreground android:drawable="@mipmap/ic_samsung_glass_dark_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_cyan.xml b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_cyan.xml
+new file mode 100644
+index 0000000..47f0a03
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_cyan.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_samsung_neon_cyan_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_silver.xml b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_silver.xml
+new file mode 100644
+index 0000000..8121b9b
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_silver.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_samsung_neon_silver_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_violet.xml b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_violet.xml
+new file mode 100644
+index 0000000..6a52de8
+--- /dev/null
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_samsung_neon_violet.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_neon_background" />
++    <foreground android:drawable="@mipmap/ic_samsung_neon_violet_foreground" />
++    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_liquid_glass.xml b/app/src/main/res/mipmap-anydpi/ic_liquid_glass.xml
+index 2b48428..67cd080 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_liquid_glass.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_liquid_glass.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_background" />
+-    <foreground android:drawable="@mipmap/ic_liquid_glass_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_background" />
++    <item android:drawable="@mipmap/ic_liquid_glass_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear.xml b/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear.xml
+index f272be7..3d70699 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_clear_background" />
+-    <foreground android:drawable="@mipmap/ic_liquid_glass_clear_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_clear_background" />
++    <item android:drawable="@mipmap/ic_liquid_glass_clear_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear_dark.xml b/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear_dark.xml
+index baf6aab..7bc0213 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear_dark.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_liquid_glass_clear_dark.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_clear_dark_background" />
+-    <foreground android:drawable="@mipmap/ic_liquid_glass_clear_dark_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_clear_dark_background" />
++    <item android:drawable="@mipmap/ic_liquid_glass_clear_dark_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_liquid_glass_dark.xml b/app/src/main/res/mipmap-anydpi/ic_liquid_glass_dark.xml
+index dd44b43..b2b98b0 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_liquid_glass_dark.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_liquid_glass_dark.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_dark_background" />
+-    <foreground android:drawable="@mipmap/ic_liquid_glass_dark_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_dark_background" />
++    <item android:drawable="@mipmap/ic_liquid_glass_dark_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_monochrome.xml b/app/src/main/res/mipmap-anydpi/ic_monochrome.xml
+index 767faa5..db7b929 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_monochrome.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_monochrome.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_monochrome_background" />
+-    <foreground android:drawable="@mipmap/ic_monochrome_foreground" />
+-    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_monochrome_background" />
++    <item android:drawable="@mipmap/ic_monochrome_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_neon_cyan.xml b/app/src/main/res/mipmap-anydpi/ic_neon_cyan.xml
+index fdd6d28..8c71903 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_neon_cyan.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_neon_cyan.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_neon_cyan_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_neon_cyan_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_neon_silver.xml b/app/src/main/res/mipmap-anydpi/ic_neon_silver.xml
+index e76d3d7..9d9d5c0 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_neon_silver.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_neon_silver.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_neon_silver_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_neon_silver_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_neon_violet.xml b/app/src/main/res/mipmap-anydpi/ic_neon_violet.xml
+index 75f462f..8e966e9 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_neon_violet.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_neon_violet.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_neon_violet_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_neon_violet_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_pixel_glass.xml b/app/src/main/res/mipmap-anydpi/ic_pixel_glass.xml
+index 63b8e28..9c08a5a 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_pixel_glass.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_pixel_glass.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_background" />
+-    <foreground android:drawable="@mipmap/ic_pixel_glass_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_background" />
++    <item android:drawable="@mipmap/ic_pixel_glass_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear.xml b/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear.xml
+index 70d1e17..9449d26 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_clear_background" />
+-    <foreground android:drawable="@mipmap/ic_pixel_glass_clear_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_clear_background" />
++    <item android:drawable="@mipmap/ic_pixel_glass_clear_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear_dark.xml b/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear_dark.xml
+index 3720999..db32919 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear_dark.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_pixel_glass_clear_dark.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_clear_dark_background" />
+-    <foreground android:drawable="@mipmap/ic_pixel_glass_clear_dark_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_clear_dark_background" />
++    <item android:drawable="@mipmap/ic_pixel_glass_clear_dark_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_pixel_glass_dark.xml b/app/src/main/res/mipmap-anydpi/ic_pixel_glass_dark.xml
+index 5600834..92056ac 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_pixel_glass_dark.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_pixel_glass_dark.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_dark_background" />
+-    <foreground android:drawable="@mipmap/ic_pixel_glass_dark_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_dark_background" />
++    <item android:drawable="@mipmap/ic_pixel_glass_dark_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_pixel_neon_cyan.xml b/app/src/main/res/mipmap-anydpi/ic_pixel_neon_cyan.xml
+index c442ab8..f9f325a 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_pixel_neon_cyan.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_pixel_neon_cyan.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_pixel_neon_cyan_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_pixel_neon_cyan_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_pixel_neon_silver.xml b/app/src/main/res/mipmap-anydpi/ic_pixel_neon_silver.xml
+index b26f490..affcda4 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_pixel_neon_silver.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_pixel_neon_silver.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_pixel_neon_silver_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_pixel_neon_silver_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_pixel_neon_violet.xml b/app/src/main/res/mipmap-anydpi/ic_pixel_neon_violet.xml
+index bafda89..3edd631 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_pixel_neon_violet.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_pixel_neon_violet.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_pixel_neon_violet_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_pixel_neon_violet_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_samsung_glass.xml b/app/src/main/res/mipmap-anydpi/ic_samsung_glass.xml
+index bd2b3c5..c5378c9 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_samsung_glass.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_samsung_glass.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_background" />
+-    <foreground android:drawable="@mipmap/ic_samsung_glass_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_background" />
++    <item android:drawable="@mipmap/ic_samsung_glass_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear.xml b/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear.xml
+index a534dfa..0c6bad8 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_clear_background" />
+-    <foreground android:drawable="@mipmap/ic_samsung_glass_clear_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_clear_background" />
++    <item android:drawable="@mipmap/ic_samsung_glass_clear_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear_dark.xml b/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear_dark.xml
+index bb6fb01..e54557f 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear_dark.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_samsung_glass_clear_dark.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_clear_dark_background" />
+-    <foreground android:drawable="@mipmap/ic_samsung_glass_clear_dark_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_clear_dark_background" />
++    <item android:drawable="@mipmap/ic_samsung_glass_clear_dark_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_samsung_glass_dark.xml b/app/src/main/res/mipmap-anydpi/ic_samsung_glass_dark.xml
+index e503eea..51e6c38 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_samsung_glass_dark.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_samsung_glass_dark.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@mipmap/ic_glass_dark_background" />
+-    <foreground android:drawable="@mipmap/ic_samsung_glass_dark_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@mipmap/ic_glass_dark_background" />
++    <item android:drawable="@mipmap/ic_samsung_glass_dark_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_samsung_neon_cyan.xml b/app/src/main/res/mipmap-anydpi/ic_samsung_neon_cyan.xml
+index 47f0a03..b69be53 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_samsung_neon_cyan.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_samsung_neon_cyan.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_samsung_neon_cyan_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_samsung_neon_cyan_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_samsung_neon_silver.xml b/app/src/main/res/mipmap-anydpi/ic_samsung_neon_silver.xml
+index 8121b9b..b76f20e 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_samsung_neon_silver.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_samsung_neon_silver.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_samsung_neon_silver_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_samsung_neon_silver_foreground" />
++</layer-list>
+diff --git a/app/src/main/res/mipmap-anydpi/ic_samsung_neon_violet.xml b/app/src/main/res/mipmap-anydpi/ic_samsung_neon_violet.xml
+index 6a52de8..47b5539 100644
+--- a/app/src/main/res/mipmap-anydpi/ic_samsung_neon_violet.xml
++++ b/app/src/main/res/mipmap-anydpi/ic_samsung_neon_violet.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@drawable/ic_neon_background" />
+-    <foreground android:drawable="@mipmap/ic_samsung_neon_violet_foreground" />
+-    <monochrome android:drawable="@mipmap/ic_glass_monochrome" />
+-</adaptive-icon>
++<!-- Android 6-7 fallback: adaptive icons need API 26, so the same layers are stacked flat. -->
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_neon_background" />
++    <item android:drawable="@mipmap/ic_samsung_neon_violet_foreground" />
++</layer-list>
+diff --git a/docs/android6-tv.md b/docs/android6-tv.md
+new file mode 100644
+index 0000000..6d64fa0
+--- /dev/null
++++ b/docs/android6-tv.md
+@@ -0,0 +1,30 @@
++# Android 6.0+ and TV box support
++
++BitChord (phone) and BitChord TV now declare `minSdk 23` (Android 6.0) instead of 26 (Android 8.0).
++`:wearos` is unchanged (Wear OS 3 = API 30).
++
++## What changed
++
++| Area | Change |
++| --- | --- |
++| `app`, `tv`, `shared`, `sharedUi` | `minSdk 26 -> 23` |
++| `app`, `tv` | core library desugaring (`java.time`, streams, ...) for API < 26 |
++| Notification channels (4 sites) | only created on API 26+ (channels do not exist before) |
++| `registerDefaultNetworkCallback` (2 sites) | `NetworkCompat.kt`: falls back to `registerNetworkCallback` below API 24 |
++| Haptics | `VibrationEffect` is API 26; touch feedback is a no-op below it |
++| `AnalysisStore` | `java.nio.file` is API 26; falls back to `File.renameTo` below it |
++| Launcher icons | `<adaptive-icon>` moved to `mipmap-anydpi-v26`; flat `layer-list` fallbacks below |
++
++The TV build (`:tv`) needed no code change beyond `minSdk`: it already declares `LEANBACK_LAUNCHER`
++and a plain `LAUNCHER` entry (for boxes without a leanback launcher), and a touchscreen is optional.
++
++## Known risks on Android 6/7 (not verifiable without a device)
++
++- **Not compiled or tested when this was written.** Run `./gradlew :app:lintDevDebug` and look for
++  `NewApi` errors: it lists any API above 23 the scan missed.
++- A dependency may require a higher `minSdk`; the manifest merger names it if so.
++- **Root certificates:** Android 7.0 and older do not trust the Let's Encrypt root (ISRG Root X1).
++  Any BitChord server that uses Let's Encrypt will fail TLS there unless that root is bundled.
++- **WebView:** the PoToken generator needs a reasonably recent system WebView. Many Android 6 TV
++  boxes have a stale one, so some YouTube streams may fail to resolve there.
++- Real-time blur is API 31+; below it the UI uses the existing translucent scrim.
+diff --git a/shared/build.gradle.kts b/shared/build.gradle.kts
+index 9b38002..fe08973 100644
+--- a/shared/build.gradle.kts
++++ b/shared/build.gradle.kts
+@@ -70,6 +70,6 @@ android {
+     // manifest merger reads as targetSdk < 4 and answers by granting every app
+     // that depends on it READ_PHONE_STATE — a permission nothing here uses.
+     defaultConfig {
+-        minSdk = 26
++        minSdk = 23
+     }
+ }
+diff --git a/shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/smart/AnalysisStore.kt b/shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/smart/AnalysisStore.kt
+index a4abfa6..0c6842f 100644
+--- a/shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/smart/AnalysisStore.kt
++++ b/shared/src/jvmSharedMain/kotlin/com/music/bitchord/playback/smart/AnalysisStore.kt
+@@ -136,16 +136,17 @@ class AnalysisStore(
+      * re-analysing a track would quietly leave the old entry in place.
+      */
+     private fun moveInto(temporary: File, file: File) {
+-        try {
+-            Files.move(
+-                temporary.toPath(),
+-                file.toPath(),
+-                StandardCopyOption.ATOMIC_MOVE,
+-                StandardCopyOption.REPLACE_EXISTING,
+-            )
+-        } catch (_: AtomicMoveNotSupportedException) {
+-            Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+-        }
++        if (NioMove.available) NioMove.move(temporary, file) else renameOver(temporary, file)
++    }
++
++    /**
++     * Android 6 and 7 (API 23-25) have no java.nio.file. There `renameTo` is rename(2): atomic,
++     * and it replaces an existing destination, so the Windows caveat above does not apply.
++     */
++    private fun renameOver(temporary: File, file: File) {
++        if (temporary.renameTo(file)) return
++        file.delete()
++        if (!temporary.renameTo(file)) throw java.io.IOException("Could not move $temporary to $file")
+     }
+ 
+     /**
+@@ -341,3 +342,24 @@ class AnalysisStore(
+             if (value.isFinite()) Math.round(value * 1000.0) / 1000.0 else 0.0
+     }
+ }
++
++/**
++ * Every java.nio.file reference lives here, so [AnalysisStore] itself never names a class that is
++ * missing on Android 6-7. Only touched once [available] is true.
++ */
++private object NioMove {
++    val available: Boolean = runCatching { Class.forName("java.nio.file.Files") }.isSuccess
++
++    fun move(temporary: File, file: File) {
++        try {
++            Files.move(
++                temporary.toPath(),
++                file.toPath(),
++                StandardCopyOption.ATOMIC_MOVE,
++                StandardCopyOption.REPLACE_EXISTING,
++            )
++        } catch (_: AtomicMoveNotSupportedException) {
++            Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
++        }
++    }
++}
+diff --git a/sharedUi/build.gradle.kts b/sharedUi/build.gradle.kts
+index 63ef7a5..2d9d9b9 100644
+--- a/sharedUi/build.gradle.kts
++++ b/sharedUi/build.gradle.kts
+@@ -106,7 +106,7 @@ android {
+     namespace = "com.music.bitchord.sharedui"
+     compileSdk = 36
+     defaultConfig {
+-        minSdk = 26
++        minSdk = 23
+     }
+ }
+ 
+diff --git a/sharedUi/src/androidMain/kotlin/com/music/bitchord/ui/haptics/Haptics.android.kt b/sharedUi/src/androidMain/kotlin/com/music/bitchord/ui/haptics/Haptics.android.kt
+index 54b83c0..e46169f 100644
+--- a/sharedUi/src/androidMain/kotlin/com/music/bitchord/ui/haptics/Haptics.android.kt
++++ b/sharedUi/src/androidMain/kotlin/com/music/bitchord/ui/haptics/Haptics.android.kt
+@@ -25,6 +25,9 @@ actual class Haptics internal constructor(context: Context) {
+     private val app = context.applicationContext
+ 
+     actual fun play(haptic: Haptic) {
++        // VibrationEffect arrived in Android 8. Below that there is no haptic engine to drive
++        // (Android 6/7 phones and TV boxes), so touch feedback is simply silent.
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+         HapticDevice.of(app)?.play(haptic)
+     }
+ }
+@@ -125,6 +128,7 @@ private fun rhythmOf(haptic: Haptic): List<Beat> = when (haptic) {
+  *
+  * Effects are immutable, so each one is compiled on first use and kept.
+  */
++@RequiresApi(Build.VERSION_CODES.O)
+ private class HapticDevice private constructor(
+     private val vibrator: Vibrator,
+     private val canCompose: Boolean,
+diff --git a/tv/build.gradle.kts b/tv/build.gradle.kts
+index e944a7b..0855a30 100644
+--- a/tv/build.gradle.kts
++++ b/tv/build.gradle.kts
+@@ -88,7 +88,7 @@ android {
+         applicationId = "com.music.bitchord.tv"
+         // 26 keeps reach wide; real-time blur (RenderEffect) kicks in on API 31+,
+         // Haze falls back to a translucent scrim below that.
+-        minSdk = 26
++        minSdk = 23
+         targetSdk = 36
+         versionCode = 43
+         versionName = "1.10.1"
+@@ -235,6 +235,8 @@ android {
+     compileOptions {
+         sourceCompatibility = JavaVersion.VERSION_17
+         targetCompatibility = JavaVersion.VERSION_17
++        // java.time, java.util.stream etc. do not exist before Android 8; this backports them.
++        isCoreLibraryDesugaringEnabled = true
+     }
+     packaging {
+         resources {
+@@ -290,6 +292,7 @@ val newPipeExtractorRaw: Configuration by configurations.creating {
+     isCanBeConsumed = false
+ }
+ dependencies {
++    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+     newPipeExtractorRaw("com.github.TeamNewPipe:NewPipeExtractor:v0.26.3")
+ }
+ val newPipeExtractorStripped = tasks.register<org.gradle.api.tasks.bundling.Jar>(
