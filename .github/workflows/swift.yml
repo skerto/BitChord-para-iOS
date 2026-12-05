@@ -1,63 +1,65 @@
-# This workflow will build a Swift project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-swift
+name: BitChord Android 6 + TV (debug APKs)
 
-name: Swift
-
-on:
-  push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+on: workflow_dispatch
 
 jobs:
   build:
-
-    runs-on: macos-latest
-
+    runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: swift build -v
-    - name: Run tests
-      run: swift test -v
-name: BitChordiOS
-options:
-  bundleIdPrefix: com.example
-  deploymentTarget:
-    iOS: "16.0"
-  createIntermediateGroups: true
-settings:
-  base:
-    SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
-    TARGETED_DEVICE_FAMILY: "1,2"   # 1 = iPhone, 2 = iPad
-targets:
-  BitChordiOS:
-    type: application
-    platform: iOS
-    sources:
-      - Sources
-    info:
-      path: Sources/Info.plist
-      properties:
-        CFBundleDisplayName: BitChord
-        UILaunchScreen: {}
-        UIBackgroundModes: [audio]
-        UIApplicationSupportsIndirectInputEvents: true
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        UISupportedInterfaceOrientations~ipad:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationPortraitUpsideDown
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        UIRequiresFullScreen: false
-        # Repositório "dono/nome" no GitHub cujas Releases indicam novas versões.
-        UpdateRepo: ""
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.bitchord
-        GENERATE_INFOPLIST_FILE: NO
+      # Baixa o BitChord original na versão exata em que o patch foi feito.
+      - name: Baixar o BitChord original
+        run: |
+          git init src
+          cd src
+          git remote add origin https://github.com/kushagrasinghx/BitChord
+          GIT_LFS_SKIP_SMUDGE=1 git fetch --depth 1 origin a085ac6fa7690f017f10ad49a22992c68061cd5f
+          git checkout FETCH_HEAD
+
+      # O patch (android6-tv.patch) fica na raiz do SEU repositório.
+      - uses: actions/checkout@v4
+        with:
+          path: mine
+
+      - name: Aplicar o patch Android 6 + TV
+        working-directory: src
+        run: git apply ../mine/android6-tv.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Escrever local.properties (chaves opcionais vazias)
+        working-directory: src
+        run: printf 'LASTFM_API_KEY=\nLASTFM_SECRET=\nLISTEN_TOGETHER_SERVER=\n' > local.properties
+
+      - name: Compilar celular e TV
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDevDebug :tv:assembleDevDebug --stacktrace
+
+      - name: APK do celular / tablet
+        uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-celular-android6
+          path: src/app/build/outputs/apk/dev/debug/*universal*.apk
+          if-no-files-found: error
+
+      - name: APK da TV / TV box
+        uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-TV-android6
+          path: src/tv/build/outputs/apk/dev/debug/*universal*.apk
+          if-no-files-found: error
+
+      - name: Relatórios (só se falhar)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorios-de-erro
+          path: |
+            src/app/build/reports/
+            src/tv/build/reports/
